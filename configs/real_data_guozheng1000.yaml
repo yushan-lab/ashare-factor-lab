@@ -1,0 +1,19 @@
+dataset_id: guozheng1000_akshare
+provider: akshare
+index_code: "399311"
+index_name: 国证1000
+raw_download_start: "2014-01-01"
+raw_download_end: "2025-12-31"
+pilot_start: "2023-01-01"
+pilot_end: "2025-12-31"
+pilot_max_symbols: 50
+universe_endpoint: index_detail_hist_cni
+price_endpoint: stock_zh_a_hist
+benchmark_primary_endpoint: stock_zh_index_daily_em
+benchmark_fallback_endpoint: index_zh_a_hist
+adjustment_modes:
+  - raw
+  - hfq
+notes:
+  - Synthetic data is only for tests and local demos.
+  - Real research must use frozen real-data snapshots and audit artifacts.
