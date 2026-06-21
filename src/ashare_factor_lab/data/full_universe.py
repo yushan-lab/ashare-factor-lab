@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import hashlib
+import json
 import pandas as pd
 
 from ashare_factor_lab.data.baostock_mapping import baostock_code_to_symbol, symbol_to_baostock_code
@@ -35,7 +37,7 @@ def build_membership_layers(raw_daily: pd.DataFrame, stock_basic: pd.DataFrame) 
     reason = pd.Series("none", index=merged.index, dtype="object")
     invalid_symbol = ~merged["symbol"].astype(str).str.fullmatch(r"\d{6}")
     before_ipo = merged["ipoDate"].notna() & (merged["date"] < merged["ipoDate"])
-    after_delist = merged["outDate"].notna() & (merged["date"] > merged["outDate"])
+    after_delist = merged["outDate"].notna() & (merged["date"] >= merged["outDate"])
     non_equity = merged["type"].astype("string").notna() & ~merged["type"].astype("string").isin(["1"])
     reason.loc[invalid_symbol] = "invalid_symbol"
     reason.loc[before_ipo] = "before_ipo"
@@ -109,6 +111,7 @@ def ensure_full_universe_artifacts(
     universe_root: Path,
     start_date: str,
     end_date: str,
+    force_rebuild_derived: bool = False,
 ) -> dict[str, pd.DataFrame]:
     root = Path(universe_root)
     master_path = root / "universe_symbol_master.parquet"
@@ -140,29 +143,33 @@ def ensure_full_universe_artifacts(
     raw_path = root / "membership_raw_daily.parquet"
     effective_path = root / "membership_effective_daily.parquet"
     adjustments_path = root / "membership_adjustments.parquet"
-    if raw_path.exists() and effective_path.exists() and adjustments_path.exists():
+    if raw_path.exists() and effective_path.exists() and adjustments_path.exists() and not force_rebuild_derived:
         raw = pd.read_parquet(raw_path)
         effective = pd.read_parquet(effective_path)
         adjustments = pd.read_parquet(adjustments_path)
     else:
-        if (root / "membership_daily.parquet").exists():
+        if raw_path.exists():
+            raw = pd.read_parquet(raw_path)
+        elif (root / "membership_daily.parquet").exists():
             existing = pd.read_parquet(root / "membership_daily.parquet")
             calendar = pd.DatetimeIndex(pd.to_datetime(existing["date"], errors="coerce").dropna().unique()).sort_values()
+            raw, _ = expand_baostock_membership(snapshots, calendar, start_date=start_date, end_date=end_date)
         else:
             raise FileNotFoundError(root / "membership_daily.parquet")
-        raw, _ = expand_baostock_membership(snapshots, calendar, start_date=start_date, end_date=end_date)
         layers = build_membership_layers(raw, stock_basic)
         raw = layers.raw_daily
         effective = layers.effective_daily
         adjustments = layers.adjustments
-        raw.to_parquet(raw_path, index=False)
-        effective.to_parquet(effective_path, index=False)
-        adjustments.to_parquet(adjustments_path, index=False)
-    if master_path.exists():
+        if not raw_path.exists():
+            _atomic_write_parquet(raw, raw_path)
+        _write_rebuild_manifest(root, [effective_path, adjustments_path, master_path])
+        _atomic_write_parquet(effective, effective_path)
+        _atomic_write_parquet(adjustments, adjustments_path)
+    if master_path.exists() and not force_rebuild_derived:
         master = pd.read_parquet(master_path)
     else:
         master = build_symbol_master(snapshots, effective, stock_basic)
-        master.to_parquet(master_path, index=False)
+        _atomic_write_parquet(master, master_path)
     return {
         "snapshots": snapshots,
         "stock_basic": stock_basic,
@@ -200,3 +207,25 @@ def _membership_session_count(membership: pd.DataFrame) -> int:
         return 0
     gaps = dates.diff().dt.days.fillna(1)
     return int((gaps > 7).sum() + 1)
+
+
+def _atomic_write_parquet(frame: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    frame.to_parquet(tmp, index=False)
+    tmp.replace(path)
+
+
+def _write_rebuild_manifest(root: Path, paths: list[Path]) -> None:
+    manifest = {
+        "operation": "rebuild_universe_derived",
+        "old_file_hashes": {path.name: _sha256(path) for path in paths if path.exists()},
+        "rebuilt_at_utc": pd.Timestamp.utcnow().isoformat(),
+    }
+    (root / "derived_rebuild_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    return digest.hexdigest()

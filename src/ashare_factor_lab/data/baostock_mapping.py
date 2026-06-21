@@ -59,7 +59,23 @@ def merge_baostock_raw_adjusted(raw: pd.DataFrame, adjusted: pd.DataFrame) -> pd
     duplicate_adjusted = int(adjusted.duplicated(["date", "symbol"], keep=False).sum())
     if duplicate_raw or duplicate_adjusted:
         raise ValueError(f"duplicate_date_symbol: raw={duplicate_raw}, adjusted={duplicate_adjusted}")
-    merged = raw.merge(adjusted, on=["date", "symbol"], how="left", validate="one_to_one")
+    raw_panel = raw.copy()
+    adjusted_panel = adjusted.copy()
+    raw_panel["raw_record_present"] = True
+    adjusted_panel["adjusted_record_present"] = True
+    merged = raw_panel.merge(adjusted_panel, on=["date", "symbol"], how="outer", validate="one_to_one")
+    merged["raw_record_present"] = merged["raw_record_present"].astype("boolean").fillna(False).astype(bool)
+    merged["adjusted_record_present"] = merged["adjusted_record_present"].astype("boolean").fillna(False).astype(bool)
+    merged["raw_adjusted_date_mismatch"] = merged["raw_record_present"] ^ merged["adjusted_record_present"]
+    if "source" in merged.columns:
+        merged["source"] = merged["source"].fillna("baostock")
+    else:
+        merged["source"] = "baostock"
+    if "is_tradable" in merged.columns:
+        merged["is_tradable"] = merged["is_tradable"].astype("boolean").fillna(False).astype(bool)
+    else:
+        merged["is_tradable"] = False
+    merged["is_suspended_placeholder"] = _is_suspended_placeholder(merged)
     columns = [
         "date",
         "symbol",
@@ -84,6 +100,10 @@ def merge_baostock_raw_adjusted(raw: pd.DataFrame, adjusted: pd.DataFrame) -> pd
         "pcf_ncf_ttm",
         "is_tradable",
         "source",
+        "raw_record_present",
+        "adjusted_record_present",
+        "raw_adjusted_date_mismatch",
+        "is_suspended_placeholder",
     ]
     return canonicalize_panel(merged.loc[:, [column for column in columns if column in merged.columns]])
 
@@ -111,6 +131,14 @@ def _percent_to_decimal(series: pd.Series) -> pd.Series:
     if not finite.empty and finite.abs().max() > 1:
         return series / 100.0
     return series
+
+
+def _is_suspended_placeholder(df: pd.DataFrame) -> pd.Series:
+    tradestatus = pd.to_numeric(df.get("tradestatus", pd.Series(np.nan, index=df.index)), errors="coerce")
+    volume = pd.to_numeric(df.get("volume", pd.Series(np.nan, index=df.index)), errors="coerce")
+    amount = pd.to_numeric(df.get("amount", pd.Series(np.nan, index=df.index)), errors="coerce")
+    raw_present = df.get("raw_record_present", pd.Series(False, index=df.index)).astype("boolean").fillna(False).astype(bool)
+    return raw_present & tradestatus.ne(1) & (volume.isna() | volume.eq(0)) & (amount.isna() | amount.eq(0))
 
 
 def _is_tradable(df: pd.DataFrame) -> pd.Series:

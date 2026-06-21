@@ -115,6 +115,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     audit_full_parser.add_argument("--input", required=True, type=Path)
     audit_full_parser.add_argument("--output", required=True, type=Path)
 
+    rebuild_universe_parser = subparsers.add_parser("rebuild-universe-derived", help="Rebuild derived universe artifacts without changing raw snapshots")
+    rebuild_universe_parser.add_argument("--universe-root", required=True, type=Path)
+    rebuild_universe_parser.add_argument("--start-date", required=True)
+    rebuild_universe_parser.add_argument("--end-date", required=True)
+    rebuild_universe_parser.add_argument("--force", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "generate-demo":
         return _generate_demo(args.output)
@@ -142,6 +148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _build_full_snapshot(args)
     if args.command == "audit-full-snapshot":
         return _audit_full_snapshot(args)
+    if args.command == "rebuild-universe-derived":
+        return _rebuild_universe_derived(args)
 
     parser.error(f"Unknown command: {args.command}")
     return 2
@@ -539,10 +547,40 @@ def _audit_full_snapshot(args: argparse.Namespace) -> int:
         "Full snapshot audit complete: "
         f"errors={result['error_count']}, warnings={result['warning_count']}, "
         f"rows={metrics['total_market_rows']}, "
-        f"quote_coverage={metrics['member_session_quote_coverage']:.6f}"
+        f"record_coverage={metrics['member_session_record_coverage']:.6f}, "
+        f"open_quote_coverage={metrics['open_member_session_valid_quote_coverage']:.6f}"
     )
     print(f"Audit output: {args.output}")
     return 1 if result["error_count"] else 0
+
+
+def _rebuild_universe_derived(args: argparse.Namespace) -> int:
+    if not args.force:
+        print("Refusing to rebuild derived universe artifacts without --force.", file=sys.stderr)
+        return 1
+    try:
+        from ashare_factor_lab.data.full_universe import ensure_full_universe_artifacts
+
+        universe = ensure_full_universe_artifacts(
+            args.universe_root,
+            args.start_date,
+            args.end_date,
+            force_rebuild_derived=True,
+        )
+    except Exception as exc:
+        print(f"Derived universe rebuild failed: {exc}", file=sys.stderr)
+        return 1
+    adjustments = universe["membership_adjustments"]
+    after_delist = adjustments.loc[adjustments["adjustment_reason"].eq("after_delist")]
+    symbols = sorted(after_delist["symbol"].astype(str).unique().tolist()) if not after_delist.empty else []
+    print(
+        "Derived universe rebuild complete: "
+        f"effective_rows={len(universe['membership_effective_daily'])}, "
+        f"after_delist_clipped_rows={len(after_delist)}, "
+        f"after_delist_symbols={symbols[:20]}"
+    )
+    print(f"Manifest: {args.universe_root / 'derived_rebuild_manifest.json'}")
+    return 0
 
 
 def _write_autodl_runbook() -> None:

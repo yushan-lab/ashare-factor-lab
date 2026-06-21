@@ -23,24 +23,46 @@ _TITLE_SUFFIX = "Real A-share public data; not an execution-grade vendor feed"
 
 def compute_member_session_coverage(panel: pd.DataFrame, universe: pd.DataFrame) -> dict[str, float]:
     if panel.empty or universe.empty:
-        return {"member_session_quote_coverage": 0.0, "member_session_adjusted_price_coverage": 0.0}
+        return {
+            "member_session_quote_coverage": 0.0,
+            "member_session_adjusted_price_coverage": 0.0,
+            "member_session_record_coverage": 0.0,
+            "open_member_session_valid_quote_coverage": 0.0,
+            "open_member_session_adjusted_price_coverage": 0.0,
+            "suspended_member_session_rate": 0.0,
+            "missing_member_record_count": 0,
+        }
     market = panel.copy()
     members = universe.loc[:, ["date", "symbol"]].drop_duplicates().copy()
     market["date"] = pd.to_datetime(market["date"], errors="coerce")
     members["date"] = pd.to_datetime(members["date"], errors="coerce")
     market["symbol"] = market["symbol"].astype(str).str.zfill(6)
     members["symbol"] = members["symbol"].astype(str).str.zfill(6)
-    ohlc = market.loc[:, ["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
-    finite_ohlc = pd.DataFrame(np.isfinite(ohlc.to_numpy(dtype=float)), columns=ohlc.columns, index=market.index)
-    market["has_valid_quote"] = (finite_ohlc & (ohlc > 0)).all(axis=1) & (
-        pd.to_numeric(market["volume"], errors="coerce") > 0
-    ) & (pd.to_numeric(market["amount"], errors="coerce") > 0)
-    market["has_adjusted_price"] = pd.to_numeric(market.get("adj_close"), errors="coerce").notna()
-    merged = members.merge(market.loc[:, ["date", "symbol", "has_valid_quote", "has_adjusted_price"]], on=["date", "symbol"], how="left")
+    market["raw_record_present"] = _bool_column(market, "raw_record_present", default=True)
+    market["adjusted_record_present"] = _bool_column(market, "adjusted_record_present", default=False)
+    market["is_suspended_placeholder"] = _suspended_placeholder(market)
+    market["has_valid_quote"] = _valid_raw_quote(market)
+    market["has_adjusted_price"] = _valid_adjusted_quote(market)
+    tradestatus = _numeric_column(market, "tradestatus")
+    market["is_open_session"] = tradestatus.eq(1) | (tradestatus.isna() & ~market["is_suspended_placeholder"])
+    merged = members.merge(
+        market.loc[:, ["date", "symbol", "raw_record_present", "is_open_session", "has_valid_quote", "has_adjusted_price", "is_suspended_placeholder"]],
+        on=["date", "symbol"],
+        how="left",
+    )
     denominator = len(merged)
+    record_present = merged["raw_record_present"].astype("boolean").fillna(False).astype(bool)
+    open_sessions = record_present & merged["is_open_session"].astype("boolean").fillna(False).astype(bool)
+    open_denominator = int(open_sessions.sum())
+    suspended = record_present & merged["is_suspended_placeholder"].astype("boolean").fillna(False).astype(bool)
     return {
-        "member_session_quote_coverage": float(merged["has_valid_quote"].fillna(False).mean()) if denominator else 0.0,
-        "member_session_adjusted_price_coverage": float(merged["has_adjusted_price"].fillna(False).mean()) if denominator else 0.0,
+        "member_session_record_coverage": float(record_present.mean()) if denominator else 0.0,
+        "open_member_session_valid_quote_coverage": float(merged.loc[open_sessions, "has_valid_quote"].astype("boolean").fillna(False).astype(bool).mean()) if open_denominator else 1.0,
+        "open_member_session_adjusted_price_coverage": float(merged.loc[open_sessions, "has_adjusted_price"].astype("boolean").fillna(False).astype(bool).mean()) if open_denominator else 1.0,
+        "suspended_member_session_rate": float(suspended.mean()) if denominator else 0.0,
+        "missing_member_record_count": int((~record_present).sum()),
+        "member_session_quote_coverage": float(merged["has_valid_quote"].astype("boolean").fillna(False).astype(bool).mean()) if denominator else 0.0,
+        "member_session_adjusted_price_coverage": float(merged["has_adjusted_price"].astype("boolean").fillna(False).astype(bool).mean()) if denominator else 0.0,
     }
 
 
@@ -48,9 +70,15 @@ def maybe_write_freeze_marker(metadata_dir: Path, manifest: dict[str, Any], audi
     metrics = audit.get("metrics", {})
     if audit.get("error_count", 0) != 0:
         return False
-    if metrics.get("member_session_quote_coverage", 0.0) < 0.99:
+    if metrics.get("member_session_record_coverage", 0.0) < 0.99:
         return False
-    if metrics.get("member_session_adjusted_price_coverage", 0.0) < 0.99:
+    if metrics.get("open_member_session_valid_quote_coverage", 0.0) < 0.99:
+        return False
+    if metrics.get("open_member_session_adjusted_price_coverage", 0.0) < 0.99:
+        return False
+    if metrics.get("raw_adjusted_date_mismatch_count", 0) != 0:
+        return False
+    if metrics.get("invalid_open_session_ohlc_count", 0) != 0:
         return False
     metadata = Path(metadata_dir)
     metadata.mkdir(parents=True, exist_ok=True)
@@ -58,8 +86,11 @@ def maybe_write_freeze_marker(metadata_dir: Path, manifest: dict[str, Any], audi
     freeze_manifest["audit_summary"] = {
         "error_count": audit.get("error_count", 0),
         "warning_count": audit.get("warning_count", 0),
-        "member_session_quote_coverage": metrics.get("member_session_quote_coverage"),
-        "member_session_adjusted_price_coverage": metrics.get("member_session_adjusted_price_coverage"),
+        "member_session_record_coverage": metrics.get("member_session_record_coverage"),
+        "open_member_session_valid_quote_coverage": metrics.get("open_member_session_valid_quote_coverage"),
+        "open_member_session_adjusted_price_coverage": metrics.get("open_member_session_adjusted_price_coverage"),
+        "raw_adjusted_date_mismatch_count": metrics.get("raw_adjusted_date_mismatch_count"),
+        "invalid_open_session_ohlc_count": metrics.get("invalid_open_session_ohlc_count"),
     }
     freeze_manifest["aggregate_content_sha256"] = aggregate_hash(metadata.parent)
     (metadata / "freeze_manifest.json").write_text(json.dumps(freeze_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -83,9 +114,10 @@ def audit_full_snapshot(input_root: Path, output_dir: Path) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     duplicate_count = int(panel.duplicated(["date", "symbol"], keep=False).sum()) if not panel.empty else 0
-    invalid_ohlc = _invalid_ohlc(panel)
+    invalid_open_ohlc = _invalid_open_session_ohlc(panel)
+    suspended_placeholder_count = int(_suspended_placeholder(panel).sum()) if not panel.empty else 0
     invalid_volume_amount = _invalid_volume_amount(panel)
-    raw_adjusted_unaligned = int(panel.loc[:, ["adj_open", "adj_high", "adj_low", "adj_close"]].isna().any(axis=1).sum()) if not panel.empty else 0
+    raw_adjusted_mismatch = int(_bool_column(panel, "raw_adjusted_date_mismatch", default=False).sum()) if not panel.empty else 0
     coverage = compute_member_session_coverage(panel, membership_effective)
     eligible_nonmember = _eligible_nonmember_count(eligibility)
     before_ipo_effective = int(adjustments.loc[adjustments["adjustment_reason"].eq("before_ipo") & adjustments["effective_is_member"].astype(bool)].shape[0]) if not adjustments.empty else 0
@@ -97,22 +129,24 @@ def audit_full_snapshot(input_root: Path, output_dir: Path) -> dict[str, Any]:
 
     for code, count, message in [
         ("duplicate_date_symbol", duplicate_count, "duplicate date-symbol rows"),
-        ("invalid_ohlc", invalid_ohlc, "invalid OHLC rows"),
+        ("invalid_open_session_ohlc", invalid_open_ohlc, "invalid OHLC rows on tradestatus==1 sessions"),
         ("invalid_volume_amount", invalid_volume_amount, "invalid volume/amount rows"),
-        ("raw_adjusted_unaligned", raw_adjusted_unaligned, "raw/adjusted dates are not aligned"),
+        ("raw_adjusted_date_mismatch", raw_adjusted_mismatch, "raw/adjusted source dates are not aligned"),
         ("eligible_nonmember", eligible_nonmember, "eligible_for_signal rows must be members"),
         ("before_ipo_effective_membership", before_ipo_effective, "effective membership before IPO"),
         ("after_delist_effective_membership", after_delist_effective, "effective membership after delist"),
     ]:
         if count:
             errors.append({"code": code, "message": message, "row_count": int(count)})
-    if coverage["member_session_quote_coverage"] < 0.99:
-        errors.append({"code": "member_session_quote_coverage_low", "message": "member-session quote coverage below 99%", "row_count": 0})
-    if coverage["member_session_adjusted_price_coverage"] < 0.99:
-        errors.append({"code": "member_session_adjusted_price_coverage_low", "message": "adjusted price coverage below 99%", "row_count": 0})
-    if missing_years:
+    if coverage["member_session_record_coverage"] < 0.99:
+        errors.append({"code": "member_session_record_coverage_low", "message": "member-session source row coverage below 99%", "row_count": 0})
+    if coverage["open_member_session_valid_quote_coverage"] < 0.99:
+        errors.append({"code": "open_member_session_valid_quote_coverage_low", "message": "open member-session valid quote coverage below 99%", "row_count": 0})
+    if coverage["open_member_session_adjusted_price_coverage"] < 0.99:
+        errors.append({"code": "open_member_session_adjusted_price_coverage_low", "message": "open member-session adjusted price coverage below 99%", "row_count": 0})
+    if missing_years and (yearly_rows.index.max() - yearly_rows.index.min() + 1 if not yearly_rows.empty else 0) > len(yearly_rows):
         errors.append({"code": "empty_years", "message": f"empty market years: {missing_years}", "row_count": len(missing_years)})
-    if eligible_stats["median"] is not None and eligible_stats["median"] < 500:
+    if len(master) >= 500 and eligible_stats["median"] is not None and eligible_stats["median"] < 500:
         errors.append({"code": "eligible_count_median_too_low", "message": "daily eligible median below 500", "row_count": 0})
     elif eligible_stats["median"] is not None and eligible_stats["median"] < 700:
         warnings.append({"code": "eligible_count_median_low", "message": "daily eligible median below 700", "row_count": 0})
@@ -128,11 +162,19 @@ def audit_full_snapshot(input_root: Path, output_dir: Path) -> dict[str, Any]:
         "start_date": _date_or_none(panel["date"].min()) if not panel.empty else None,
         "end_date": _date_or_none(panel["date"].max()) if not panel.empty else None,
         "duplicate_date_symbol": duplicate_count,
-        "invalid_ohlc_count": invalid_ohlc,
+        "invalid_ohlc_count": invalid_open_ohlc,
+        "invalid_open_session_ohlc_count": invalid_open_ohlc,
         "invalid_volume_amount_count": invalid_volume_amount,
-        "raw_adjusted_unaligned_count": raw_adjusted_unaligned,
+        "raw_adjusted_unaligned_count": raw_adjusted_mismatch,
+        "raw_adjusted_date_mismatch_count": raw_adjusted_mismatch,
         "member_session_quote_coverage": coverage["member_session_quote_coverage"],
         "member_session_adjusted_price_coverage": coverage["member_session_adjusted_price_coverage"],
+        "member_session_record_coverage": coverage["member_session_record_coverage"],
+        "open_member_session_valid_quote_coverage": coverage["open_member_session_valid_quote_coverage"],
+        "open_member_session_adjusted_price_coverage": coverage["open_member_session_adjusted_price_coverage"],
+        "suspended_member_session_rate": coverage["suspended_member_session_rate"],
+        "missing_member_record_count": coverage["missing_member_record_count"],
+        "suspended_placeholder_count": suspended_placeholder_count,
         "active_universe_size_by_date": _series_date_dict(membership_effective.groupby("date")["symbol"].nunique().sort_index()),
         "eligible_count_by_date": _series_date_dict(eligible_by_date),
         "eligible_count_stats": eligible_stats,
@@ -164,24 +206,68 @@ def aggregate_hash(root: Path) -> str:
     return digest.hexdigest()
 
 
-def _invalid_ohlc(panel: pd.DataFrame) -> int:
+def _invalid_open_session_ohlc(panel: pd.DataFrame) -> int:
     if panel.empty:
         return 0
+    tradestatus = _numeric_column(panel, "tradestatus")
+    open_session = tradestatus.eq(1) | (tradestatus.isna() & ~_suspended_placeholder(panel))
     ohlc = panel.loc[:, ["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
     finite = pd.DataFrame(np.isfinite(ohlc.to_numpy(dtype=float)), columns=ohlc.columns, index=panel.index)
     bounds = (ohlc["high"] >= ohlc[["open", "close", "low"]].max(axis=1)) & (
         ohlc["low"] <= ohlc[["open", "close", "high"]].min(axis=1)
     )
-    return int((~((finite & (ohlc > 0)).all(axis=1) & bounds)).sum())
+    valid = ((finite & (ohlc > 0)).all(axis=1) & bounds)
+    return int((open_session & ~valid).sum())
 
 
 def _invalid_volume_amount(panel: pd.DataFrame) -> int:
     if panel.empty:
         return 0
-    volume = pd.to_numeric(panel["volume"], errors="coerce")
-    amount = pd.to_numeric(panel["amount"], errors="coerce")
+    volume = _numeric_column(panel, "volume")
+    amount = _numeric_column(panel, "amount")
     valid = np.isfinite(volume.to_numpy(float)) & np.isfinite(amount.to_numpy(float)) & (volume >= 0) & (amount >= 0)
     return int((~pd.Series(valid, index=panel.index)).sum())
+
+
+def _valid_raw_quote(panel: pd.DataFrame) -> pd.Series:
+    ohlc = panel.loc[:, ["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+    finite = pd.DataFrame(np.isfinite(ohlc.to_numpy(dtype=float)), columns=ohlc.columns, index=panel.index)
+    volume = _numeric_column(panel, "volume")
+    amount = _numeric_column(panel, "amount")
+    return (finite & (ohlc > 0)).all(axis=1) & volume.gt(0) & amount.gt(0)
+
+
+def _valid_adjusted_quote(panel: pd.DataFrame) -> pd.Series:
+    columns = ["adj_open", "adj_high", "adj_low", "adj_close"]
+    if not set(columns).issubset(panel.columns):
+        return pd.Series(False, index=panel.index)
+    adjusted = panel.loc[:, columns].apply(pd.to_numeric, errors="coerce")
+    finite = pd.DataFrame(np.isfinite(adjusted.to_numpy(dtype=float)), columns=columns, index=panel.index)
+    return (finite & (adjusted > 0)).all(axis=1)
+
+
+def _suspended_placeholder(panel: pd.DataFrame) -> pd.Series:
+    if panel.empty:
+        return pd.Series(dtype=bool)
+    if "is_suspended_placeholder" in panel.columns:
+        return panel["is_suspended_placeholder"].astype("boolean").fillna(False).astype(bool)
+    tradestatus = _numeric_column(panel, "tradestatus")
+    volume = _numeric_column(panel, "volume")
+    amount = _numeric_column(panel, "amount")
+    raw_present = _bool_column(panel, "raw_record_present", default=True)
+    return raw_present & tradestatus.ne(1) & (volume.isna() | volume.eq(0)) & (amount.isna() | amount.eq(0))
+
+
+def _bool_column(frame: pd.DataFrame, column: str, default: bool) -> pd.Series:
+    if column not in frame.columns:
+        return pd.Series(default, index=frame.index, dtype=bool)
+    return frame[column].astype("boolean").fillna(default).astype(bool)
+
+
+def _numeric_column(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame.columns:
+        return pd.Series(np.nan, index=frame.index, dtype="float64")
+    return pd.to_numeric(frame[column], errors="coerce")
 
 
 def _eligible_nonmember_count(eligibility: pd.DataFrame) -> int:
@@ -256,8 +342,10 @@ def _audit_md(result: dict[str, Any]) -> str:
             "",
             f"- Rows: {metrics['total_market_rows']}",
             f"- Symbols: {metrics['historical_symbol_count']}",
-            f"- Quote coverage: {metrics['member_session_quote_coverage']:.6f}",
-            f"- Adjusted coverage: {metrics['member_session_adjusted_price_coverage']:.6f}",
+            f"- Member source-row coverage: {metrics['member_session_record_coverage']:.6f}",
+            f"- Open-session raw quote coverage: {metrics['open_member_session_valid_quote_coverage']:.6f}",
+            f"- Open-session adjusted quote coverage: {metrics['open_member_session_adjusted_price_coverage']:.6f}",
+            f"- Tradable-member rate (legacy quote coverage): {metrics['member_session_quote_coverage']:.6f}",
             f"- Errors: {result['error_count']}",
             f"- Warnings: {result['warning_count']}",
             "",

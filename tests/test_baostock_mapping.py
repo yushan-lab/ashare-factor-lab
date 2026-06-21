@@ -92,6 +92,46 @@ def test_raw_and_adjusted_dates_merge() -> None:
 
     assert merged.loc[0, "open"] == 10.0
     assert merged.loc[0, "adj_open"] == 20.0
+    assert bool(merged.loc[0, "raw_record_present"]) is True
+    assert bool(merged.loc[0, "adjusted_record_present"]) is True
+
+
+def test_suspended_empty_ohlc_raw_and_adjusted_same_date_is_not_mismatch() -> None:
+    raw = normalize_baostock_history(_history_df(open_value=""), adjusted=False)
+    adjusted = normalize_baostock_history(_history_df(open_value=""), adjusted=True)
+    raw.loc[:, ["open", "high", "low", "close"]] = pd.NA
+    adjusted.loc[:, ["adj_open", "adj_high", "adj_low", "adj_close"]] = pd.NA
+    raw.loc[0, ["tradestatus", "volume", "amount"]] = [0, 0.0, 0.0]
+    raw.loc[0, "symbol"] = "300114"
+    adjusted.loc[0, "symbol"] = "300114"
+
+    merged = merge_baostock_raw_adjusted(raw, adjusted)
+
+    assert bool(merged.loc[0, "raw_record_present"]) is True
+    assert bool(merged.loc[0, "adjusted_record_present"]) is True
+    assert bool(merged.loc[0, "raw_adjusted_date_mismatch"]) is False
+    assert bool(merged.loc[0, "is_suspended_placeholder"]) is True
+
+
+def test_suspended_repeated_price_zero_volume_is_placeholder() -> None:
+    raw = normalize_baostock_history(_history_df(open_value="10"), adjusted=False)
+    adjusted = normalize_baostock_history(_history_df(open_value="20"), adjusted=True)
+    raw.loc[0, ["tradestatus", "volume", "amount"]] = [0, 0.0, 0.0]
+
+    merged = merge_baostock_raw_adjusted(raw, adjusted)
+
+    assert bool(merged.loc[0, "is_suspended_placeholder"]) is True
+
+
+def test_raw_adjusted_missing_side_sets_date_mismatch() -> None:
+    raw = normalize_baostock_history(_history_df(open_value="10"), adjusted=False)
+    adjusted = normalize_baostock_history(_history_df(open_value="20"), adjusted=True)
+    adjusted.loc[0, "date"] = pd.Timestamp("2024-01-03")
+
+    merged = merge_baostock_raw_adjusted(raw, adjusted)
+
+    mismatch = merged.sort_values("date")["raw_adjusted_date_mismatch"].astype(bool).tolist()
+    assert mismatch == [True, True]
 
 
 def _history_df(open_value: str) -> pd.DataFrame:
